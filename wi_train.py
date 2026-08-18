@@ -59,6 +59,18 @@ train_files = [image for folder in train_images_folders for image in list_images
 test_files = [image for folder in test_images_folders for image in list_images(folder)]
 print(f"Found {len(train_files)} train word images, {len(test_files)} test word images")
 
+val_files = train_files[::10]
+val_writers = [parse_writer_id(f) for f in val_files]
+train_files_supervised = [f for i, f in enumerate(train_files) if i % 10 != 0]
+train_writers_supervised = [parse_writer_id(f) for i, f in enumerate(train_files) if i % 10 != 0]
+if len(train_files_supervised) == 0:
+    train_files_supervised = train_files
+    train_writers_supervised = [parse_writer_id(f) for f in train_files_supervised]
+if len(val_files) == 0:
+    val_files = train_files_supervised[:1]
+    val_writers = train_writers_supervised[:1]
+print(f"Supervised split -> train: {len(train_files_supervised)} words, val: {len(val_files)} words")
+
 train_writers = [parse_writer_id(f) for f in train_files]
 test_writers  = [parse_writer_id(f) for f in test_files]
 print(f"Unique train writers: {len(set(train_writers))}, unique test writers: {len(set(test_writers))}")
@@ -197,7 +209,8 @@ class WriterGraphDataset(Dataset):
         data.path = path
         return data
 
-train_dataset = WriterGraphDataset(train_files, train_writers, cache_dir="./graph_cache/train")
+train_dataset = WriterGraphDataset(train_files_supervised, train_writers_supervised, cache_dir="./graph_cache/train")
+val_dataset   = WriterGraphDataset(val_files, val_writers, cache_dir="./graph_cache/val")
 test_dataset  = WriterGraphDataset(test_files,  test_writers,  cache_dir="./graph_cache/test")
 
 NUM_TRAIN_CLASSES = len(train_dataset.id_to_label)
@@ -326,14 +339,33 @@ def pretrain_contrastive(model, dataset, epochs=20, batch_size=16, lr=1e-3):
 #################################################
 ## 8. Training loop (supervised fine-tuning)
 #################################################
-def train_supervised(model, train_dataset, epochs=40, batch_size=32, lr=3e-4):
+@torch.no_grad()
+def evaluate_validation_loss(model, val_dataset, batch_size=32):
+    loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    model.eval()
+    arcface_loss.eval()
+    total_val_loss = 0.0
+    for batch in loader:
+        batch = batch.to(DEVICE)
+        embeddings = model(batch)
+        labels = batch.y.squeeze(-1)
+        arc = arcface_loss(embeddings, labels)
+        hard_pairs = triplet_miner(embeddings, labels)
+        trip = triplet_loss(embeddings, labels, hard_pairs)
+        loss = arc + TRIPLET_WEIGHT * trip
+        total_val_loss += loss.item()
+    return total_val_loss / max(len(loader), 1)
+
+
+def train_supervised(model, train_dataset, val_dataset=None, epochs=40, batch_size=32, lr=3e-4):
     loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     params = list(model.parameters()) + list(arcface_loss.parameters())
     optimizer = torch.optim.Adam(params, lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-    model.train()
     for epoch in range(epochs):
+        model.train()
+        arcface_loss.train()
         total_loss, total_arc, total_trip = 0.0, 0.0, 0.0
         for batch in tqdm(loader, desc=f"Epoch {epoch+1}/{epochs}", leave=False):
             batch = batch.to(DEVICE)
@@ -353,8 +385,12 @@ def train_supervised(model, train_dataset, epochs=40, batch_size=32, lr=3e-4):
             total_arc += arc.item()
             total_trip += trip.item()
         scheduler.step()
+        val_loss = None
+        if val_dataset is not None and len(val_dataset) > 0:
+            val_loss = evaluate_validation_loss(model, val_dataset, batch_size=batch_size)
         print(f"Epoch {epoch+1}: total={total_loss/len(loader):.4f} "
-              f"arcface={total_arc/len(loader):.4f} triplet={total_trip/len(loader):.4f}")
+              f"arcface={total_arc/len(loader):.4f} triplet={total_trip/len(loader):.4f} "
+              f"val_loss={(val_loss if val_loss is not None else float('nan')):.4f}")
     return model
 
 
@@ -364,7 +400,7 @@ model = WriterGNN(in_dim=130, hidden_dim=256, embed_dim=EMBED_DIM).to(DEVICE)
 # model = pretrain_contrastive(model, train_dataset, epochs=20)
 
 # Step 2: supervised fine-tuning
-model = train_supervised(model, train_dataset, epochs=2, batch_size=64, lr=3e-3)
+model = train_supervised(model, train_dataset, val_dataset=val_dataset, epochs=2, batch_size=64, lr=3e-3)
 
 # TMP
 # torch.save(model.state_dict(), "./gnn_model_1.pt")
